@@ -1,0 +1,6 @@
+# ripgrep / fd ignore rules for agent code search.
+# Retired code, local harness caches, and temporary worktrees stay out of
+# default search; pass --no-ignore-dot to search them explicitly.
+archive/
+.worktrees/
+.harness/

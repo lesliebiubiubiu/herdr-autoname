@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Safe, dry-run-by-default git worktree & hygiene helper.
+
+By default, inspects the repository in strictly read-only mode and reports:
+  - Prunable worktrees (directories already deleted, only metadata left)
+  - Active worktrees (for visibility; never removed without explicit opt-in)
+  - Merged local temporary branches matching configured prefixes
+  - Ignored-but-tracked files (awareness only; never removed)
+
+Pass --apply to prune prunable worktrees and delete merged, non-checked-out
+temporary branches using safe `git branch -d` (never `-D`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Sequence
+
+DEFAULT_BASE = "main"
+DEFAULT_PREFIXES: tuple[str, ...] = ("wt/", "subagent-")
+
+
+@dataclass
+class WorktreeEntry:
+    path: str
+    head: str
+    branch: str | None
+    detached: bool
+    bare: bool
+    is_main: bool
+    is_current: bool
+    locked: bool
+    prunable: bool
+    prunable_reason: str | None = None
+    clean: bool | None = None
+    merged: bool = False
+    removable: bool = False
+
+
+class GitError(RuntimeError):
+    """Raised when a required git inspection command fails."""
+
+
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        msg = proc.stderr.strip() or proc.stdout.strip() or f"git {' '.join(args)} failed"
+        raise GitError(msg)
+    return proc
+
+
+def _resolve_repo_root(cwd: Path) -> Path:
+    proc = _run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
+    return Path(proc.stdout.strip()).resolve()
+
+
+def _verify_base(repo_root: Path, base: str) -> None:
+    proc = _run_git(
+        ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
+        cwd=repo_root,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise GitError(f"Base ref '{base}' does not resolve to a commit.")
+
+
+def _is_ancestor(repo_root: Path, branch: str, base: str) -> bool:
+    proc = _run_git(
+        ["merge-base", "--is-ancestor", f"refs/heads/{branch}", f"{base}^{{commit}}"],
+        cwd=repo_root,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    msg = proc.stderr.strip() or f"Failed checking ancestry for {branch}"
+    raise GitError(msg)
+
+
+def _is_worktree_clean(worktree_path: Path) -> bool:
+    proc = _run_git(["status", "--porcelain"], cwd=worktree_path)
+    return proc.stdout.strip() == ""
+
+
+def _parse_worktrees(
+    repo_root: Path,
+    base: str,
+) -> tuple[list[WorktreeEntry], list[WorktreeEntry]]:
+    proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_root)
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            if current:
+                blocks.append(current)
+                current = []
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+
+    prunable_list: list[WorktreeEntry] = []
+    active_list: list[WorktreeEntry] = []
+
+    for idx, block in enumerate(blocks):
+        path_str = ""
+        head = ""
+        branch: str | None = None
+        detached = False
+        bare = False
+        locked = False
+        prunable = False
+        prunable_reason: str | None = None
+
+        for line in block:
+            if line.startswith("worktree "):
+                path_str = line[len("worktree ") :].strip()
+            elif line.startswith("HEAD "):
+                head = line[len("HEAD ") :].strip()
+            elif line.startswith("branch "):
+                ref = line[len("branch ") :].strip()
+                prefix = "refs/heads/"
+                branch = ref[len(prefix) :] if ref.startswith(prefix) else ref
+            elif line == "detached":
+                detached = True
+            elif line == "bare":
+                bare = True
+            elif line == "locked" or line.startswith("locked "):
+                locked = True
+            elif line == "prunable" or line.startswith("prunable "):
+                prunable = True
+                reason = line[len("prunable") :].strip()
+                prunable_reason = reason or "prunable"
+
+        if not path_str:
+            continue
+
+        wt_path = Path(path_str)
+        is_main = idx == 0
+        try:
+            is_current = wt_path.resolve() == repo_root
+        except OSError:
+            is_current = False
+
+        if not prunable and not wt_path.exists():
+            prunable = True
+            prunable_reason = "directory missing"
+
+        entry = WorktreeEntry(
+            path=path_str,
+            head=head,
+            branch=branch,
+            detached=detached,
+            bare=bare,
+            is_main=is_main,
+            is_current=is_current,
+            locked=locked,
+            prunable=prunable,
+            prunable_reason=prunable_reason,
+        )
+
+        if prunable:
+            prunable_list.append(entry)
+            continue
+
+        if not bare:
+            entry.clean = _is_worktree_clean(wt_path)
+            if branch is not None and branch != base:
+                entry.merged = _is_ancestor(repo_root, branch, base)
+            entry.removable = (
+                not entry.is_main
+                and not entry.is_current
+                and not entry.locked
+                and not entry.detached
+                and entry.branch is not None
+                and entry.branch != base
+                and entry.clean is True
+                and entry.merged is True
+            )
+
+        active_list.append(entry)
+
+    return prunable_list, active_list
+
+
+def _list_local_branches(repo_root: Path) -> list[str]:
+    proc = _run_git(
+        ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        cwd=repo_root,
+    )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _find_merged_temp_branches(
+    repo_root: Path,
+    base: str,
+    prefixes: Sequence[str],
+    checked_out_branches: set[str],
+) -> list[str]:
+    merged: list[str] = []
+    for branch in _list_local_branches(repo_root):
+        if branch == base:
+            continue
+        if not any(branch.startswith(prefix) for prefix in prefixes):
+            continue
+        if branch in checked_out_branches:
+            continue
+        if _is_ancestor(repo_root, branch, base):
+            merged.append(branch)
+    return sorted(merged)
+
+
+def _find_ignored_tracked_files(repo_root: Path) -> list[str]:
+    proc = _run_git(["ls-files", "-ci", "--exclude-standard"], cwd=repo_root)
+    return sorted(line for line in proc.stdout.splitlines() if line)
+
+
+def inspect_repo(
+    repo_root: Path,
+    *,
+    base: str,
+    prefixes: Sequence[str],
+    remove_clean_merged: bool,
+    apply: bool,
+) -> dict[str, object]:
+    _verify_base(repo_root, base)
+
+    prunable_worktrees, active_worktrees = _parse_worktrees(repo_root, base)
+    active_checked_out = {
+        wt.branch for wt in active_worktrees if wt.branch is not None
+    }
+    merged_temp_branches = _find_merged_temp_branches(
+        repo_root, base, prefixes, active_checked_out
+    )
+    ignored_tracked_files = _find_ignored_tracked_files(repo_root)
+
+    actions: dict[str, object] = {
+        "pruned_worktrees": False,
+        "removed_worktrees": [],
+        "deleted_branches": [],
+        "errors": [],
+    }
+
+    if apply:
+        removed_worktrees: list[str] = []
+        deleted_branches: list[str] = []
+        errors: list[str] = []
+
+        if prunable_worktrees:
+            proc = _run_git(["worktree", "prune"], cwd=repo_root, check=False)
+            if proc.returncode == 0:
+                actions["pruned_worktrees"] = True
+            else:
+                errors.append(
+                    f"git worktree prune failed: {proc.stderr.strip() or proc.stdout.strip()}"
+                )
+
+        if remove_clean_merged:
+            for wt in active_worktrees:
+                if not wt.removable:
+                    continue
+                proc = _run_git(
+                    ["worktree", "remove", wt.path],
+                    cwd=repo_root,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    removed_worktrees.append(wt.path)
+                    if wt.branch is not None:
+                        active_checked_out.discard(wt.branch)
+                else:
+                    errors.append(
+                        f"git worktree remove {wt.path} failed: "
+                        f"{proc.stderr.strip() or proc.stdout.strip()}"
+                    )
+            if removed_worktrees:
+                merged_temp_branches = _find_merged_temp_branches(
+                    repo_root, base, prefixes, active_checked_out
+                )
+
+        for branch in merged_temp_branches:
+            proc = _run_git(["branch", "-d", branch], cwd=repo_root, check=False)
+            if proc.returncode == 0:
+                deleted_branches.append(branch)
+            else:
+                errors.append(
+                    f"git branch -d {branch} failed: "
+                    f"{proc.stderr.strip() or proc.stdout.strip()}"
+                )
+
+        actions["removed_worktrees"] = removed_worktrees
+        actions["deleted_branches"] = deleted_branches
+        actions["errors"] = errors
+
+    return {
+        "mode": "apply" if apply else "dry-run",
+        "repo_root": str(repo_root),
+        "base": base,
+        "prefixes": list(prefixes),
+        "remove_clean_merged": remove_clean_merged,
+        "prunable_worktrees": [asdict(wt) for wt in prunable_worktrees],
+        "active_worktrees": [asdict(wt) for wt in active_worktrees],
+        "merged_temp_branches": merged_temp_branches,
+        "ignored_tracked_files": ignored_tracked_files,
+        "actions": actions,
+    }
+
+
+def _format_human_report(report: dict[str, object]) -> str:
+    lines: list[str] = []
+    mode_label = (
+        "APPLY" if report["mode"] == "apply" else "DRY-RUN (read-only)"
+    )
+    lines.append(f"worktree-tidy [{mode_label}]")
+    lines.append(f"  repo:     {report['repo_root']}")
+    lines.append(f"  base:     {report['base']}")
+    lines.append(f"  prefixes: {', '.join(report['prefixes'])}")
+    lines.append("")
+
+    prunable: list[dict[str, object]] = report["prunable_worktrees"]  # type: ignore[assignment]
+    lines.append(f"Prunable worktrees ({len(prunable)}):")
+    if prunable:
+        for wt in prunable:
+            reason = f" ({wt['prunable_reason']})" if wt.get("prunable_reason") else ""
+            branch_info = f" [{wt['branch']}]" if wt.get("branch") else ""
+            lines.append(f"  - {wt['path']}{branch_info}{reason}")
+    else:
+        lines.append("  (none)")
+    lines.append("")
+
+    active: list[dict[str, object]] = report["active_worktrees"]  # type: ignore[assignment]
+    lines.append(f"Active worktrees ({len(active)}):")
+    if active:
+        for wt in active:
+            tags: list[str] = []
+            if wt.get("is_main"):
+                tags.append("main")
+            if wt.get("is_current"):
+                tags.append("current")
+            if wt.get("detached"):
+                tags.append("detached")
+            elif wt.get("branch"):
+                tags.append(str(wt["branch"]))
+            if wt.get("clean") is True:
+                tags.append("clean")
+            elif wt.get("clean") is False:
+                tags.append("dirty")
+            if wt.get("merged"):
+                tags.append("merged")
+            if wt.get("locked"):
+                tags.append("locked")
+            if wt.get("removable") and report["remove_clean_merged"]:
+                tags.append("eligible-for-remove")
+            lines.append(f"  - {wt['path']} ({', '.join(tags)})")
+    else:
+        lines.append("  (none)")
+    lines.append("")
+
+    branches: list[str] = report["merged_temp_branches"]  # type: ignore[assignment]
+    lines.append(f"Merged temporary branches ({len(branches)}):")
+    if branches:
+        for branch in branches:
+            lines.append(f"  - {branch}")
+    else:
+        lines.append("  (none)")
+    lines.append("")
+
+    ignored: list[str] = report["ignored_tracked_files"]  # type: ignore[assignment]
+    lines.append(f"Ignored-but-tracked files ({len(ignored)}, report-only):")
+    if ignored:
+        for path in ignored:
+            lines.append(f"  - {path}")
+    else:
+        lines.append("  (none)")
+
+    actions: dict[str, object] = report["actions"]  # type: ignore[assignment]
+    if report["mode"] == "apply":
+        lines.append("")
+        lines.append("Actions taken:")
+        pruned = bool(actions["pruned_worktrees"])
+        removed: list[str] = actions["removed_worktrees"]  # type: ignore[assignment]
+        deleted: list[str] = actions["deleted_branches"]  # type: ignore[assignment]
+        errors: list[str] = actions["errors"]  # type: ignore[assignment]
+        if not (pruned or removed or deleted or errors):
+            lines.append("  (no actions needed)")
+        else:
+            if pruned:
+                lines.append("  - ran `git worktree prune`")
+            for wt_path in removed:
+                lines.append(f"  - removed clean merged worktree: {wt_path}")
+            for branch in deleted:
+                lines.append(f"  - deleted merged branch: {branch}")
+            for err in errors:
+                lines.append(f"  - ERROR: {err}")
+    else:
+        removable_count = (
+            sum(1 for wt in active if wt.get("removable"))
+            if report["remove_clean_merged"]
+            else 0
+        )
+        if prunable or branches or removable_count:
+            lines.append("")
+            lines.append("Dry-run only; no changes made. Re-run with --apply to clean up.")
+
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="worktree-tidy",
+        description=(
+            "Safe, dry-run-by-default git worktree and temporary-branch hygiene helper."
+        ),
+    )
+    parser.add_argument(
+        "--base",
+        default=DEFAULT_BASE,
+        help=f"Base branch to check merge ancestry against (default: {DEFAULT_BASE}).",
+    )
+    parser.add_argument(
+        "--prefix",
+        action="append",
+        default=None,
+        help=(
+            "Branch prefix eligible for merged temporary branch cleanup; repeatable "
+            f"(default: {', '.join(DEFAULT_PREFIXES)})."
+        ),
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help=(
+            "Execute safe cleanups (prune prunable worktrees and delete merged "
+            "temporary branches with `git branch -d`). Default is strictly read-only."
+        ),
+    )
+    parser.add_argument(
+        "--remove-clean-merged",
+        action="store_true",
+        help=(
+            "With --apply, also remove active non-main, non-current, unlocked, clean "
+            "worktrees whose branch is merged into --base."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit a machine-readable JSON report.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path inside the target git repository (default: current directory).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    prefixes = tuple(args.prefix) if args.prefix else DEFAULT_PREFIXES
+
+    try:
+        repo_root = _resolve_repo_root(Path(args.repo))
+        report = inspect_repo(
+            repo_root,
+            base=args.base,
+            prefixes=prefixes,
+            remove_clean_merged=args.remove_clean_merged,
+            apply=args.apply,
+        )
+    except GitError as exc:
+        print(f"worktree-tidy: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=False))
+    else:
+        print(_format_human_report(report))
+
+    errors: list[str] = report["actions"]["errors"]  # type: ignore[index]
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1308 @@
+#!/usr/bin/env python3
+"""herdr-autoname: Zero-dependency external auto-namer for Herdr desktop app.
+
+Watches `hc events --json` and renames unnamed Herdr tabs (while preserving
+project space names and filling unnamed spaces with their folder basename)
+using pure local rules across coding agents (Antigravity, Codex, Claude Code,
+Pi, etc.) without touching Herdr's shipped files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+STATE_PATH = Path.home() / ".local" / "state" / "herdr-autoname" / "state.json"
+CODEX_DIR = Path.home() / ".codex"
+
+NATIVE_TITLE_AGENTS = {"antigravity", "agy", "codex"}
+CODEX_SCREEN_FALLBACK_AFTER_S = 60.0
+OVERWRITE_STABLE_S = 3.0
+UNNAMED_SPACE_NAMES = {"", "~", "/", "untitled"}
+UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+
+AGENT_NAMES = {
+    "agy",
+    "antigravity",
+    "codex",
+    "claude",
+    "claude-code",
+    "pi",
+    "gemini",
+    "opencode",
+    "aider",
+    "goose",
+}
+
+GENERIC_TITLES = {
+    "",
+    "~",
+    "/",
+    "working",
+    "working...",
+    "idle",
+    "done",
+    "blocked",
+    "error",
+    "thinking",
+    "thinking...",
+    "loading",
+    "loading...",
+    "running",
+    "ready",
+    "untitled",
+    "new chat",
+    "new conversation",
+    "zsh",
+    "bash",
+    "fish",
+    "nu",
+    "sh",
+    "tmux",
+    "agy",
+    "antigravity",
+    "codex",
+    "claude",
+    "claude code",
+    "pi",
+    "gemini",
+    "opencode",
+    "aider",
+    "herdr",
+    # Common short conversational acks (not task names)
+    "ok",
+    "okay",
+    "yes",
+    "no",
+    "y",
+    "n",
+    "go",
+    "continue",
+    "proceed",
+    "sure",
+    "thanks",
+    "thx",
+    "lgtm",
+    "可以",
+    "好的",
+    "好",
+    "行",
+    "嗯",
+    "是的",
+    "对",
+    "继续",
+    "继续吧",
+    "没问题",
+    "确认",
+    "同意",
+    "谢谢",
+    "收到",
+    "开始",
+    "开始吧",
+    "动手吧",
+    "执行吧",
+    # Generic section headings / meta words (not descriptive task names)
+    "plan",
+    "summary",
+    "overview",
+    "update",
+    "status",
+    "next",
+    "next steps",
+    "todo",
+    "notes",
+    "一句话总览",
+    "总结",
+    "概览",
+    "总览",
+    "下一步",
+    "下一步是什么",
+    "还有什么需要决定",
+    "计划",
+    "方案",
+    "进展",
+    "进度",
+    "现状",
+    "分析",
+    "排查",
+    "调研",
+}
+
+REPLY_PREFIXES = (
+    "收到",
+    "已完成",
+    "已全部",
+    "已清理",
+    "已修复",
+    "已经",
+    "好了",
+    "可以的",
+    "好的，",
+    "明白",
+    "全部绿灯",
+    "Done",
+    "Completed",
+    "I've ",
+    "I have ",
+)
+
+OUTLINE_HEADING_RE = re.compile(r"^(?:[一二三四五六七八九十]+|[0-9]+)[、.．)）]\s*")
+EPHEMERAL_QUESTION_RE = re.compile(
+    r"^(?:下一步|接下来|然后呢|还有什么|怎么看|怎么样|行吗|可以吗|为什么|怎么回事|what(?:'s| is)\s+next|any\s+updates?)\b",
+    re.I,
+)
+COMPLETION_SUFFIX_RE = re.compile(r"(?:已全部完成|已完成|已清理干净|绿灯收官|全部收官)[。！!]?$")
+
+LEADING_NOISE_RE = re.compile(
+    r"^[\s⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●○◐◑◒◓▸►▹▶✓✔✗✘✦✧⚡🤖π·•—–\-:*✳⠂⠐⠠⠄]+",
+)
+
+PROMPT_LINE_RE = re.compile(r"^\s*(?:>|›|❯|You:|User:)\s+(.+)$")
+
+SCREEN_NOISE_RE = re.compile(
+    r"^(?:"
+    r"ask\s+codex\s+to\s+do\s+anything"
+    r"|ask\s+anything"
+    r"|type\s+a\s+message"
+    r"|send\s+a\s+message"
+    r"|enter\s+a\s+prompt"
+    r"|auto\s+mode\s*:"
+    r"|\d+\.\s*(?:yes|no|allow|deny|approve|reject|skip|cancel)\b"
+    r")",
+    re.I,
+)
+BOX_DRAWING_RE = re.compile(r"[│─┌┐└┘├┤┬┴┼═║]")
+
+FILLER_PREFIXES = (
+    "帮我",
+    "请帮我",
+    "麻烦帮我",
+    "请问",
+    "请你",
+    "请",
+    "我想",
+    "我需要",
+    "能不能帮我",
+    "能不能",
+    "可以帮我",
+    "Please ",
+    "please ",
+    "Help me ",
+    "help me ",
+    "Can you ",
+    "can you ",
+)
+
+FLAGS_WITH_VALUE = {
+    "-m",
+    "--model",
+    "-c",
+    "--config",
+    "-a",
+    "--approval-policy",
+    "-s",
+    "--sandbox",
+    "-p",
+    "--provider",
+    "--thinking",
+    "--cwd",
+    "-C",
+    "--profile",
+    "--name",
+    "--on",
+    "--timeout",
+    "--output",
+    "--lines",
+}
+
+
+def run_cmd(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", str(exc)
+
+
+def run_json(cmd: list[str], timeout: float = 8.0) -> Any | None:
+    rc, out, _ = run_cmd(cmd, timeout=timeout)
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return None
+
+
+def display_width(text: str) -> int:
+    width = 0
+    for ch in text:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def truncate_width(text: str, max_cols: int = 30) -> str:
+    if display_width(text) <= max_cols:
+        return text
+    out: list[str] = []
+    cur = 0
+    limit = max_cols - 1
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cur + w > limit:
+            break
+        out.append(ch)
+        cur += w
+    cut = "".join(out)
+    # If we cut in the middle of an ASCII word, snap back to the last space
+    if len(cut) < len(text) and cut and cut[-1].isascii() and cut[-1].isalnum():
+        next_ch = text[len(cut)]
+        if next_ch.isascii() and next_ch.isalnum() and " " in cut:
+            word_cut = cut.rsplit(" ", 1)[0]
+            if display_width(word_cut) >= max_cols // 2:
+                cut = word_cut
+    return cut.rstrip(" -_.,;:，。；：/(") + "…"
+
+
+def is_generic_name(candidate: str, folder: str = "") -> bool:
+    raw = candidate.strip()
+    low = raw.lower()
+    if low in GENERIC_TITLES:
+        return True
+    if re.fullmatch(r"\d+", raw):
+        return True
+    if re.fullmatch(r"(?:[a-zA-Z0-9_.-]+/)?t[a-z0-9]{2,6}", raw):
+        return True
+    if re.fullmatch(r"[\w.-]+@[\w.-]+(?::.*)?", raw):
+        return True
+    if raw.startswith(("/", "~/", "./", "../")) and " " not in raw:
+        return True
+    folder_base = Path(folder).name if folder else ""
+    if folder_base and low == folder_base.lower():
+        return True
+    return False
+
+
+def clean_title(text: str, folder: str = "", max_cols: int = 28) -> str | None:
+    if not text:
+        return None
+    # Take first non-empty line
+    line = ""
+    for part in text.splitlines():
+        s = part.strip()
+        if s:
+            line = s
+            break
+    if not line:
+        return None
+
+    # Strip markdown heading markers and bullets
+    line = re.sub(r"^\s*#+\s*", "", line)
+    line = LEADING_NOISE_RE.sub("", line).strip()
+
+    # Strip Pi-style prefix like "π - my-repo" or "pi - task"
+    m = re.match(r"^(?:π|pi|claude(?:\s+code)?|codex|agy)\s*[-–—:|]\s*(.+)$", line, re.I)
+    if m:
+        line = m.group(1).strip()
+
+    # Collapse whitespace
+    line = re.sub(r"\s+", " ", line).strip()
+
+    # Strip boilerplate prefixes
+    for prefix in FILLER_PREFIXES:
+        if line.startswith(prefix) and len(line) > len(prefix) + 2:
+            line = line[len(prefix) :].strip()
+            break
+
+    # Keep first clause if very long
+    if display_width(line) > max_cols:
+        clause = re.split(r"[。！？!?；;]|(?:\.\s+)|(?:\s+[-–—]\s+)", line, maxsplit=1)[0].strip()
+        if len(clause) >= 4:
+            line = clause
+
+    line = line.strip(" \t\r\n\"'`.,;:，。；：")
+    if not line or is_generic_name(line, folder=folder):
+        return None
+    return truncate_width(line, max_cols=max_cols)
+
+
+def extract_prompt_from_argv(argv: list[str] | None, folder: str, max_cols: int) -> str | None:
+    if not argv or len(argv) < 2:
+        return None
+    exe = Path(argv[0]).name.lower()
+    if exe not in AGENT_NAMES:
+        return None
+
+    positionals: list[str] = []
+    skip_next = False
+    for arg in argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in FLAGS_WITH_VALUE:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        positionals.append(arg)
+
+    if not positionals:
+        return None
+
+    prompt = positionals[-1].strip()
+    if len(prompt) < 4:
+        return None
+
+    # Strip common subagent preamble like "You are running on remote-host. Complete ..."
+    prompt = re.sub(
+        r"^You are running on [^.\n]+\.\s*",
+        "",
+        prompt,
+        flags=re.I,
+    )
+    return clean_title(prompt, folder=folder, max_cols=max_cols)
+
+
+SOURCE_RANK = {
+    "status.msg": 5,
+    "codex.db": 5,
+    "title": 4,
+    "hc.name": 3,
+    "foreground.argv": 2,
+    "argv": 2,
+    "screen": 1,
+}
+
+
+def find_codex_state_db() -> Path | None:
+    try:
+        if not CODEX_DIR.exists():
+            return None
+        candidates = list(CODEX_DIR.glob("state_*.sqlite"))
+    except OSError:
+        return None
+    best_ver = -1
+    best_path: Path | None = None
+    for p in candidates:
+        m = re.fullmatch(r"state_(\d+)\.sqlite", p.name)
+        if not m:
+            continue
+        ver = int(m.group(1))
+        if ver > best_ver:
+            best_ver = ver
+            best_path = p
+    return best_path
+
+
+def lookup_codex_session_index(thread_id: str) -> str | None:
+    idx_path = CODEX_DIR / "session_index.jsonl"
+    latest: str | None = None
+    try:
+        if not idx_path.exists():
+            return None
+        with idx_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if thread_id not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("id") == thread_id:
+                    name = obj.get("thread_name")
+                    if isinstance(name, str) and name.strip():
+                        latest = name.strip()
+    except OSError:
+        return None
+    return latest
+
+
+def extract_uuid_from_argv(argv: list[str] | None) -> str | None:
+    if not argv:
+        return None
+    for arg in argv:
+        m = UUID_RE.search(arg)
+        if m:
+            return m.group(0)
+    return None
+
+
+def open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        conn = sqlite3.connect(str(db_path), timeout=1.0)
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+
+
+def derive_codex_thread_name(
+    term_info: dict[str, Any],
+    folder: str,
+    max_cols: int,
+    claimed_threads: set[str] | None = None,
+    preferred_thread_id: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Read Codex's AI-generated thread name from ~/.codex/state_*.sqlite.
+
+    Returns (cleaned_title, matched_thread_id).
+    """
+    fg = term_info.get("foreground")
+    fg_argv = fg.get("argv") if isinstance(fg, dict) else None
+    explicit_tid = extract_uuid_from_argv(fg_argv) or extract_uuid_from_argv(term_info.get("argv"))
+
+    turn = term_info.get("turn") or 0
+    if turn < 1 and not explicit_tid and not preferred_thread_id:
+        return None, None
+
+    db_path = find_codex_state_db()
+    if db_path is None:
+        return None, None
+
+    term_created_ms = int(term_info.get("created_ms") or 0)
+    status_ms = int(term_info.get("status_ms") or 0)
+    cwd_candidates = [folder] if folder else []
+    if folder:
+        try:
+            real_folder = os.path.realpath(folder)
+            if real_folder and real_folder not in cwd_candidates:
+                cwd_candidates.append(real_folder)
+        except OSError:
+            pass
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(db_path)
+        cur = conn.cursor()
+
+        # Direct lookup if resumed by explicit thread UUID
+        if explicit_tid:
+            row = cur.execute(
+                "SELECT id, name FROM threads WHERE id = ?",
+                (explicit_tid,),
+            ).fetchone()
+            if row:
+                tid, name = row[0], row[1]
+                raw_name = (name or "").strip() or (lookup_codex_session_index(tid) or "")
+                cand = clean_title(raw_name, folder=folder, max_cols=max_cols) if raw_name else None
+                return cand, tid
+
+        if not cwd_candidates:
+            return None, None
+
+        placeholders = ",".join("?" for _ in cwd_candidates)
+        min_updated_ms = max(0, term_created_ms - 5000)
+        rows = cur.execute(
+            f"SELECT id, name, title, created_at_ms, updated_at_ms "
+            f"FROM threads "
+            f"WHERE cwd IN ({placeholders}) "
+            f"  AND archived = 0 "
+            f"  AND source NOT LIKE '{{%' "
+            f"  AND source != 'exec' "
+            f"  AND updated_at_ms >= ? "
+            f"ORDER BY updated_at_ms DESC "
+            f"LIMIT 20",
+            (*cwd_candidates, min_updated_ms),
+        ).fetchall()
+    except sqlite3.Error:
+        return None, None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    if not rows:
+        return None, None
+
+    claimed = claimed_threads or set()
+    available = [r for r in rows if r[0] not in claimed or r[0] == preferred_thread_id]
+    if not available:
+        return None, None
+
+    # Prefer threads created with or after this terminal, fall back to resumed/active threads safely
+    fresh = [r for r in available if (r[3] or 0) >= term_created_ms - 5000]
+    all_argv = (fg_argv or []) + (term_info.get("argv") or [])
+    is_resume = any(str(a).lower() == "resume" for a in all_argv)
+    if fresh:
+        pool = fresh
+    elif is_resume or (preferred_thread_id and any(r[0] == preferred_thread_id for r in available)):
+        pool = available
+    elif status_ms > 0:
+        pool = [r for r in available if r[4] and abs(int(r[4]) - status_ms) <= 30_000]
+        if not pool:
+            return None, None
+    else:
+        return None, None
+
+    argv_prompt = extract_prompt_from_argv(fg_argv, folder=folder, max_cols=80) or extract_prompt_from_argv(
+        term_info.get("argv"), folder=folder, max_cols=80
+    )
+
+    def score(row: tuple[Any, ...]) -> tuple[int, int, int]:
+        tid, _name, raw_title, created_ms, updated_ms = row
+        prompt_miss = 1
+        if argv_prompt and isinstance(raw_title, str) and argv_prompt[:24].lower() in raw_title.lower():
+            prompt_miss = 0
+        pref_miss = 0 if (preferred_thread_id and tid == preferred_thread_id) else 1
+        if status_ms > 0 and updated_ms:
+            dist = abs(int(updated_ms) - status_ms)
+        elif term_created_ms > 0 and created_ms:
+            dist = abs(int(created_ms) - term_created_ms)
+        else:
+            dist = 0
+        return (prompt_miss, pref_miss if dist < 120_000 else 1, dist)
+
+    chosen = min(pool, key=score)
+    tid = chosen[0]
+    raw_name = (chosen[1] or "").strip() or (lookup_codex_session_index(tid) or "")
+    if not raw_name:
+        return None, tid
+    cand = clean_title(raw_name, folder=folder, max_cols=max_cols)
+    return cand, tid
+
+
+def extract_prompt_from_screen(addr: str, folder: str, max_cols: int) -> str | None:
+    rc, out, _ = run_cmd(["hc", "read", addr, "--lines", "80"], timeout=5.0)
+    if rc != 0 or not out:
+        return None
+    for raw_line in out.splitlines():
+        m = PROMPT_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        body = m.group(1).strip()
+        # Skip inter-agent hc messages, XML injections, UI placeholders, menus, and box-drawing borders
+        if body.startswith("<"):
+            continue
+        if SCREEN_NOISE_RE.match(body) or BOX_DRAWING_RE.search(body):
+            continue
+        cand = clean_title(body, folder=folder, max_cols=max_cols)
+        if cand and display_width(cand) >= 6:
+            return cand
+    return None
+
+
+def looks_like_reply_preview(msg: str) -> bool:
+    s = msg.strip()
+    if "`" in s or "**" in s or s.startswith("#"):
+        return True
+    if OUTLINE_HEADING_RE.match(s):
+        return True
+    if any(s.startswith(p) for p in REPLY_PREFIXES):
+        return True
+    if COMPLETION_SUFFIX_RE.search(s):
+        return True
+    if EPHEMERAL_QUESTION_RE.match(s):
+        return True
+    if s.endswith(("?", "？")) and display_width(s) <= 18:
+        return True
+    if re.search(r"[，。；！？]|(?:\.\s)", s) and display_width(s) > 26:
+        return True
+    return False
+
+
+def derive_space_folder_name(folder: str, term_folder: str = "") -> str | None:
+    try:
+        home_real = os.path.realpath(str(Path.home()))
+    except OSError:
+        home_real = str(Path.home())
+    for candidate in (folder, term_folder):
+        if not candidate:
+            continue
+        cleaned = candidate.rstrip("/")
+        if not cleaned or cleaned in ("/", "~"):
+            continue
+        try:
+            if os.path.realpath(cleaned) == home_real:
+                continue
+        except OSError:
+            pass
+        base = Path(cleaned).name
+        if base and base not in ("~", "/", "Users"):
+            return base
+    return None
+
+
+def derive_task_name(
+    term_info: dict[str, Any],
+    folder: str,
+    max_cols: int = 48,
+    allow_screen_read: bool = True,
+    claimed_threads: set[str] | None = None,
+    preferred_thread_id: str | None = None,
+) -> tuple[str | None, str, str | None]:
+    """Return (name, source, thread_id) using pure local rules."""
+    status = term_info.get("status")
+    fg = term_info.get("foreground")
+    fg_name = (fg.get("name") or "").lower() if isinstance(fg, dict) else ""
+    app_name = (status.get("app") or "").lower() if isinstance(status, dict) else ""
+    is_codex = fg_name == "codex" or app_name == "codex"
+    is_antigravity = fg_name in ("agy", "antigravity") or app_name in ("agy", "antigravity")
+
+    # 1. Agent status.msg (Antigravity conversation title while working; ignore idle/done/blocked/error reply previews)
+    if isinstance(status, dict):
+        msg = status.get("msg")
+        st = (status.get("state") or "").lower()
+        if isinstance(msg, str) and msg.strip() and st == "working":
+            is_approval = bool(re.match(r"^(?:Approve|Allow|Confirm|Waiting for)\b", msg.strip(), re.I))
+            if not is_approval and not looks_like_reply_preview(msg):
+                cand = clean_title(msg, folder=folder, max_cols=max_cols)
+                if cand:
+                    return cand, "status.msg", None
+
+    # 2. Codex local SQLite thread name (AI-generated title from ~/.codex/state_*.sqlite)
+    matched_codex_tid: str | None = None
+    if is_codex:
+        cand, matched_codex_tid = derive_codex_thread_name(
+            term_info,
+            folder=folder,
+            max_cols=max_cols,
+            claimed_threads=claimed_threads,
+            preferred_thread_id=preferred_thread_id,
+        )
+        if cand:
+            return cand, "codex.db", matched_codex_tid
+
+    # 3. Terminal OSC title
+    title = term_info.get("title")
+    if isinstance(title, str):
+        cand = clean_title(title, folder=folder, max_cols=max_cols)
+        if cand:
+            return cand, "title", None
+
+    # 4. Explicit hc terminal name (e.g. hc run --name mac-transfer)
+    hc_name = term_info.get("name")
+    if isinstance(hc_name, str):
+        cand = clean_title(hc_name, folder=folder, max_cols=max_cols)
+        if cand:
+            return cand, "hc.name", None
+
+    # 5. Initial prompt in foreground.argv or argv (skip for Codex while waiting for codex.db title)
+    if not is_codex:
+        fg_argv = fg.get("argv") if isinstance(fg, dict) else None
+        cand = extract_prompt_from_argv(fg_argv, folder=folder, max_cols=max_cols)
+        if cand:
+            return cand, "foreground.argv", None
+
+        cand = extract_prompt_from_argv(term_info.get("argv"), folder=folder, max_cols=max_cols)
+        if cand:
+            return cand, "argv", None
+
+    # 6. Fallback: read terminal screen for first user prompt (turn >= 1)
+    #    - Never jump the gun on Antigravity (wait for native status.msg title)
+    #    - For Codex, only fall back after CODEX_SCREEN_FALLBACK_AFTER_S if codex.db still has no title
+    if allow_screen_read and (term_info.get("turn") or 0) >= 1:
+        if is_antigravity:
+            return None, "", None
+        if is_codex:
+            ref_ms = int(term_info.get("status_ms") or term_info.get("created_ms") or 0)
+            age_s = (time.time() * 1000.0 - ref_ms) / 1000.0 if ref_ms > 0 else 0.0
+            if age_s < CODEX_SCREEN_FALLBACK_AFTER_S:
+                return None, "", matched_codex_tid
+        if fg_name in AGENT_NAMES or app_name in AGENT_NAMES:
+            addr = term_info.get("address")
+            if isinstance(addr, str) and addr:
+                cand = extract_prompt_from_screen(addr, folder=folder, max_cols=max_cols)
+                if cand:
+                    return cand, "screen", matched_codex_tid
+
+    return None, "", matched_codex_tid
+
+
+def load_state() -> dict[str, dict[str, Any]]:
+    if not STATE_PATH.exists():
+        return {"tabs": {}, "spaces": {}}
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "tabs": dict(data.get("tabs") or {}),
+                "spaces": dict(data.get("spaces") or {}),
+            }
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"tabs": {}, "spaces": {}}
+
+
+def save_state(state: dict[str, dict[str, Any]]) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(STATE_PATH)
+
+
+def prev_entry(bucket: dict[str, Any], key: str) -> tuple[str | None, int, str | None]:
+    val = bucket.get(key)
+    if isinstance(val, dict):
+        return val.get("name"), int(val.get("rank") or 0), val.get("thread_id")
+    if isinstance(val, str):
+        return val, 0, None
+    return None, 0, None
+
+
+def is_auto_tab_name(tab_id: str, tab_name: str, state: dict[str, dict[str, Any]]) -> bool:
+    if not tab_name or re.fullmatch(r"\d+", tab_name.strip()):
+        return True
+    prev_name, _, _ = prev_entry(state["tabs"], tab_id)
+    return prev_name is not None and tab_name == prev_name
+
+
+def is_auto_space_name(
+    space_id: str,
+    space_name: str,
+    folder: str,
+    state: dict[str, dict[str, Any]],
+) -> bool:
+    if not space_name or space_name in ("~", "untitled"):
+        return True
+    prev_name, _, _ = prev_entry(state["spaces"], space_id)
+    if prev_name is not None and space_name == prev_name:
+        return True
+    if folder:
+        base = Path(folder).name
+        if base and space_name == base:
+            return True
+    return False
+
+
+def should_skip_overwrite(current_name: str, prev_name: str | None, prev_rank: int, new_rank: int) -> bool:
+    if prev_name != current_name:
+        return False
+    if new_rank < prev_rank:
+        return True
+    # Lock low-confidence names (screen / argv) once set so scrolling does not flap the title
+    if new_rank == prev_rank and new_rank <= 2:
+        return True
+    return False
+
+
+def herdr_rename(kind: str, target_id: str, name: str, dry_run: bool) -> bool:
+    cmd_name = "tab.rename" if kind == "tab" else "space.rename"
+    payload = json.dumps({"id": target_id, "name": name}, ensure_ascii=False)
+    if dry_run:
+        return True
+    rc, _, err = run_cmd(["herdr-app", "do", cmd_name, payload], timeout=5.0)
+    if rc != 0:
+        print(f"[herdr-autoname] failed {cmd_name} {target_id}: {err.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def sync_all(
+    state: dict[str, dict[str, Any]],
+    target: str = "tab",
+    max_cols: int = 48,
+    dry_run: bool = False,
+    only_terminal: str | None = None,
+    include_remote: bool = False,
+    verbose: bool = False,
+    pending_renames: dict[str, tuple[str, float]] | None = None,
+) -> tuple[int, int]:
+    layout = run_json(["herdr-app", "ls"], timeout=6.0)
+    if not isinstance(layout, dict):
+        if verbose:
+            print("[herdr-autoname] herdr-app ls unavailable (window closed?)", file=sys.stderr)
+        return 0, 0
+
+    spaces = layout.get("spaces") or []
+    changes = 0
+    pending_native = 0
+    state_dirty = False
+    live_tab_ids: set[str] = set()
+    live_space_ids: set[str] = set()
+    for space in spaces:
+        if not include_remote and space.get("machine"):
+            continue
+        sid = space.get("id") or ""
+        if sid:
+            live_space_ids.add(sid)
+        for tab in space.get("tabs") or []:
+            tid = tab.get("id") or ""
+            if tid:
+                live_tab_ids.add(tid)
+
+    claimed_threads: set[str] = {
+        v["thread_id"]
+        for k, v in state["tabs"].items()
+        if k in live_tab_ids and isinstance(v, dict) and isinstance(v.get("thread_id"), str) and v["thread_id"]
+    }
+
+    for space in spaces:
+        if not include_remote and space.get("machine"):
+            continue
+        space_id = space.get("id") or ""
+        space_name = space.get("name") or ""
+        folder = space.get("folder") or ""
+        tabs = space.get("tabs") or []
+        space_is_unnamed = space_name.strip().lower() in UNNAMED_SPACE_NAMES
+
+        # In default tab-only mode, fill truly unnamed spaces ("" / "~" / "untitled") with their folder basename.
+        if target == "tab" and space_is_unnamed:
+            fallback_dir_name = derive_space_folder_name(folder)
+            if fallback_dir_name and fallback_dir_name != space_name:
+                prefix = "[dry-run] " if dry_run else ""
+                print(
+                    f"{prefix}space {space_name!r} -> {fallback_dir_name!r}  (via=folder)",
+                    flush=True,
+                )
+                if herdr_rename("space", space_id, fallback_dir_name, dry_run=dry_run):
+                    changes += 1
+                    space_name = fallback_dir_name
+                    space_is_unnamed = False
+
+        for tab in tabs:
+            tab_id = tab.get("id") or ""
+            tab_name = tab.get("name") or ""
+            terms = tab.get("terminals") or []
+            if not terms:
+                continue
+
+            if only_terminal:
+                if not any(t.get("terminal") == only_terminal for t in terms):
+                    continue
+
+            # Prefer an agent terminal if multiple panes exist in the tab
+            chosen = next((t for t in terms if t.get("app")), terms[0])
+            addr = chosen.get("terminal")
+            if not addr:
+                continue
+
+            can_rename_tab = target in ("both", "tab") and is_auto_tab_name(tab_id, tab_name, state)
+            can_rename_space = (
+                target in ("both", "space")
+                and len(tabs) == 1
+                and is_auto_space_name(space_id, space_name, folder, state)
+            )
+            if not can_rename_tab and not can_rename_space and not (target == "tab" and space_is_unnamed):
+                if verbose:
+                    print(
+                        f"[skip-manual] space={space_name!r} tab={tab_name!r} term={addr}",
+                        file=sys.stderr,
+                    )
+                continue
+
+            term_info = run_json(["hc", "get", addr, "--json"], timeout=5.0)
+            if not isinstance(term_info, dict):
+                continue
+
+            term_folder = (
+                (term_info.get("foreground") or {}).get("cwd")
+                or term_info.get("cwd")
+                or folder
+            )
+            if target == "tab" and space_is_unnamed:
+                fallback_dir_name = derive_space_folder_name(folder, term_folder)
+                if fallback_dir_name and fallback_dir_name != space_name:
+                    prefix = "[dry-run] " if dry_run else ""
+                    print(
+                        f"{prefix}space {space_name!r} -> {fallback_dir_name!r}  (term={addr}, via=term.cwd)",
+                        flush=True,
+                    )
+                    if herdr_rename("space", space_id, fallback_dir_name, dry_run=dry_run):
+                        changes += 1
+                        space_name = fallback_dir_name
+                        space_is_unnamed = False
+
+            if not can_rename_tab and not can_rename_space:
+                continue
+
+            prev_tab_name, prev_tab_rank, prev_thread_id = prev_entry(state["tabs"], tab_id)
+            derived, source, thread_id = derive_task_name(
+                term_info,
+                folder=term_folder,
+                max_cols=max_cols,
+                claimed_threads=claimed_threads,
+                preferred_thread_id=prev_thread_id,
+            )
+            if thread_id:
+                claimed_threads.add(thread_id)
+
+            if not derived:
+                fg = term_info.get("foreground")
+                fg_name = (fg.get("name") or "").lower() if isinstance(fg, dict) else ""
+                st_obj = term_info.get("status")
+                app_name = (st_obj.get("app") or "").lower() if isinstance(st_obj, dict) else ""
+                if (
+                    (fg_name in NATIVE_TITLE_AGENTS or app_name in NATIVE_TITLE_AGENTS)
+                    and (term_info.get("turn") or 0) >= 1
+                    and prev_tab_rank < 5
+                ):
+                    pending_native += 1
+                if verbose:
+                    print(
+                        f"[no-title] space={space_name!r} tab={tab_name!r} term={addr}",
+                        file=sys.stderr,
+                    )
+                continue
+
+            new_rank = SOURCE_RANK.get(source, 0)
+            if new_rank < 5:
+                fg = term_info.get("foreground")
+                fg_name = (fg.get("name") or "").lower() if isinstance(fg, dict) else ""
+                st_obj = term_info.get("status")
+                app_name = (st_obj.get("app") or "").lower() if isinstance(st_obj, dict) else ""
+                if fg_name in NATIVE_TITLE_AGENTS or app_name in NATIVE_TITLE_AGENTS:
+                    pending_native += 1
+
+            if can_rename_tab and tab_name == derived and pending_renames is not None:
+                pending_renames.pop(tab_id, None)
+
+            if can_rename_tab and tab_name != derived:
+                if should_skip_overwrite(tab_name, prev_tab_name, prev_tab_rank, new_rank):
+                    pass
+                elif (
+                    pending_renames is not None
+                    and source == "status.msg"
+                    and prev_tab_name == tab_name
+                    and prev_tab_rank >= 5
+                    and new_rank >= 5
+                ):
+                    now_m = time.monotonic()
+                    seen = pending_renames.get(tab_id)
+                    if seen is None or seen[0] != derived:
+                        pending_renames[tab_id] = (derived, now_m)
+                        pending_native += 1
+                    elif now_m - seen[1] < OVERWRITE_STABLE_S:
+                        pending_native += 1
+                    else:
+                        pending_renames.pop(tab_id, None)
+                        prefix = "[dry-run] " if dry_run else ""
+                        print(
+                            f"{prefix}tab   {tab_name!r} -> {derived!r}  (term={addr}, via={source}, space={space_name!r})",
+                            flush=True,
+                        )
+                        if herdr_rename("tab", tab_id, derived, dry_run=dry_run):
+                            changes += 1
+                            if not dry_run:
+                                entry: dict[str, Any] = {"name": derived, "rank": new_rank}
+                                if thread_id:
+                                    entry["thread_id"] = thread_id
+                                state["tabs"][tab_id] = entry
+                                state_dirty = True
+                else:
+                    if pending_renames is not None:
+                        pending_renames.pop(tab_id, None)
+                    prefix = "[dry-run] " if dry_run else ""
+                    print(
+                        f"{prefix}tab   {tab_name!r} -> {derived!r}  (term={addr}, via={source}, space={space_name!r})",
+                        flush=True,
+                    )
+                    if herdr_rename("tab", tab_id, derived, dry_run=dry_run):
+                        changes += 1
+                        if not dry_run:
+                            entry = {"name": derived, "rank": new_rank}
+                            if thread_id:
+                                entry["thread_id"] = thread_id
+                            state["tabs"][tab_id] = entry
+                            state_dirty = True
+
+            if can_rename_space and space_name != derived:
+                prev_space_name, prev_space_rank, _ = prev_entry(state["spaces"], space_id)
+                if should_skip_overwrite(space_name, prev_space_name, prev_space_rank, new_rank):
+                    pass
+                else:
+                    prefix = "[dry-run] " if dry_run else ""
+                    print(
+                        f"{prefix}space {space_name!r} -> {derived!r}  (term={addr}, via={source})",
+                        flush=True,
+                    )
+                    if herdr_rename("space", space_id, derived, dry_run=dry_run):
+                        changes += 1
+                        if not dry_run:
+                            entry = {"name": derived, "rank": new_rank}
+                            if thread_id:
+                                entry["thread_id"] = thread_id
+                            state["spaces"][space_id] = entry
+                            state_dirty = True
+
+    # Prune closed tabs/spaces on full sync
+    if not only_terminal and not dry_run:
+        for k in list(state["tabs"]):
+            if k not in live_tab_ids:
+                del state["tabs"][k]
+                state_dirty = True
+        for k in list(state["spaces"]):
+            if k not in live_space_ids:
+                del state["spaces"][k]
+                state_dirty = True
+        if pending_renames is not None:
+            for k in list(pending_renames):
+                if k not in live_tab_ids:
+                    del pending_renames[k]
+
+    if state_dirty and not dry_run:
+        save_state(state)
+
+    return changes, pending_native
+
+
+def codex_title_mtime() -> float:
+    try:
+        return (CODEX_DIR / "session_index.jsonl").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def run_daemon(
+    target: str,
+    max_cols: int,
+    dry_run: bool,
+    include_remote: bool,
+    verbose: bool,
+) -> int:
+    stop = False
+
+    def handle_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    state = load_state()
+    pending_renames: dict[str, tuple[str, float]] = {}
+    _, pending_native = sync_all(
+        state,
+        target=target,
+        max_cols=max_cols,
+        dry_run=dry_run,
+        include_remote=include_remote,
+        verbose=verbose,
+        pending_renames=pending_renames,
+    )
+    last_full_sync = time.monotonic()
+    last_pending_sync = last_full_sync
+    last_codex_mtime = codex_title_mtime()
+    last_term_check: dict[str, float] = {}
+
+    while not stop:
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                ["hc", "events", "--json"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            buf = b""
+            while not stop:
+                wait_s = 3.0 if pending_native > 0 else 10.0
+                ready, _, _ = select.select([fd], [], [], wait_s)
+                now = time.monotonic()
+
+                if not ready:
+                    cur_codex_mtime = codex_title_mtime()
+                    need_pending_poll = pending_native > 0 and (now - last_pending_sync >= 3.0)
+                    need_codex_refresh = cur_codex_mtime > last_codex_mtime
+                    need_full_sync = now - last_full_sync >= 60.0
+                    if need_pending_poll or need_codex_refresh or need_full_sync:
+                        _, pending_native = sync_all(
+                            state,
+                            target=target,
+                            max_cols=max_cols,
+                            dry_run=dry_run,
+                            include_remote=include_remote,
+                            verbose=verbose,
+                            pending_renames=pending_renames,
+                        )
+                        last_full_sync = now
+                        last_pending_sync = now
+                        last_codex_mtime = cur_codex_mtime
+                    continue
+
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    if stop:
+                        break
+                    now = time.monotonic()
+                    if now - last_full_sync >= 60.0:
+                        _, pending_native = sync_all(
+                            state,
+                            target=target,
+                            max_cols=max_cols,
+                            dry_run=dry_run,
+                            include_remote=include_remote,
+                            verbose=verbose,
+                            pending_renames=pending_renames,
+                        )
+                        last_full_sync = now
+                        last_pending_sync = now
+                        last_codex_mtime = codex_title_mtime()
+
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    kind = str(ev.get("event") or ev.get("kind") or ev.get("type") or "")
+                    if kind == "heartbeat":
+                        if pending_native > 0 and now - last_pending_sync >= 3.0:
+                            _, pending_native = sync_all(
+                                state,
+                                target=target,
+                                max_cols=max_cols,
+                                dry_run=dry_run,
+                                include_remote=include_remote,
+                                verbose=verbose,
+                                pending_renames=pending_renames,
+                            )
+                            last_full_sync = now
+                            last_pending_sync = now
+                            last_codex_mtime = codex_title_mtime()
+                        continue
+                    if kind not in ("status", "title", "turn", "created", "labels", "restarted"):
+                        continue
+
+                    addr = ev.get("terminal") or ev.get("address")
+                    if isinstance(addr, str) and addr:
+                        if not include_remote and "/" in addr:
+                            continue
+                        if now - last_term_check.get(addr, 0.0) < 1.5:
+                            continue
+                        last_term_check[addr] = now
+                        _, term_pending = sync_all(
+                            state,
+                            target=target,
+                            max_cols=max_cols,
+                            dry_run=dry_run,
+                            only_terminal=addr,
+                            include_remote=include_remote,
+                            verbose=verbose,
+                            pending_renames=pending_renames,
+                        )
+                        if term_pending > 0:
+                            pending_native = max(pending_native, term_pending)
+                            last_pending_sync = now
+                    else:
+                        _, pending_native = sync_all(
+                            state,
+                            target=target,
+                            max_cols=max_cols,
+                            dry_run=dry_run,
+                            include_remote=include_remote,
+                            verbose=verbose,
+                            pending_renames=pending_renames,
+                        )
+                        last_full_sync = now
+                        last_pending_sync = now
+                        last_codex_mtime = codex_title_mtime()
+        except OSError as exc:
+            print(f"[herdr-autoname] hc events error: {exc}", file=sys.stderr)
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        if not stop:
+            time.sleep(2.0)
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Auto-name unnamed Herdr tabs/spaces from live agent tasks using pure local rules."
+    )
+    parser.add_argument(
+        "--target",
+        choices=("both", "tab", "space"),
+        default="tab",
+        help="What to auto-rename: tab (default: unnamed tabs only; fills truly unnamed spaces with folder name), both, or space.",
+    )
+    parser.add_argument(
+        "--max-cols",
+        type=int,
+        default=48,
+        help="Max display width (CJK=2, ASCII=1) for generated names (default: 48).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single sync pass and exit.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned renames without modifying Herdr (implies --once unless --daemon).",
+    )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Keep watching hc events even when --dry-run is set.",
+    )
+    parser.add_argument(
+        "--include-remote",
+        action="store_true",
+        help="Also rename spaces/tabs belonging to remote connected machines (default: local machine only to avoid dual-daemon races).",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Log skipped manual names and terminals without titles.",
+    )
+    args = parser.parse_args()
+
+    if args.once or (args.dry_run and not args.daemon):
+        state = load_state()
+        sync_all(
+            state,
+            target=args.target,
+            max_cols=args.max_cols,
+            dry_run=args.dry_run,
+            include_remote=args.include_remote,
+            verbose=args.verbose,
+        )
+        return 0
+
+    return run_daemon(
+        target=args.target,
+        max_cols=args.max_cols,
+        dry_run=args.dry_run,
+        include_remote=args.include_remote,
+        verbose=args.verbose,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

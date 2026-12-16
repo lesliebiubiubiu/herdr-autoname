@@ -1,0 +1,11 @@
+# Local OS, sync, agent worktree, and harness hygiene
+.DS_Store
+*.sync-conflict-*
+/.worktrees/
+/.harness/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
