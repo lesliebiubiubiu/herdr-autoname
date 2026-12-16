@@ -4,6 +4,10 @@ Zero-dependency tab auto-naming daemon and two-line Agents sidebar mod for the [
 
 Keep every coding-agent tab named after its live task—without clobbering your project Space names—and read full task titles plus `hc` terminal IDs cleanly in the sidebar.
 
+![Agents Cards preview](preview.png)
+
+> Looking for the Herdr community mod spec? See [RECIPE.md](RECIPE.md) for exact UI geometry, theme tokens, and behavior.
+
 ## Why this exists
 
 When running multiple coding agents (Antigravity, Codex, Claude Code, Pi, etc.) across local and remote machines in Herdr:
@@ -46,6 +50,16 @@ When running multiple coding agents (Antigravity, Codex, Claude Code, Pi, etc.) 
 - **macOS** for automatic `launchd` background service setup (on Linux, run `bin/herdr-autoname` directly or via systemd)
 
 ## Quick Start
+
+You can adopt `herdr-autoname` in two ways:
+
+1. **Herdr mod only** (`mods/agents-cards/`): pure GPUI sidebar mod with no background daemon and no SQLite access (only runs `hc label` when you pin/unpin a row). Install via `herdr.dev/mods` or:
+
+```bash
+python3 scripts/install.py --mod --layout agents-cards
+```
+
+2. **Full kit with optional auto-naming daemon** (`bin/herdr-autoname` + `mods/agents-cards/`): adds the background daemon (runs `hc` / `herdr-app` and reads local `~/.codex/state_*.sqlite` read-only to infer Codex thread titles) and an optional macOS LaunchAgent.
 
 Preview everything the installer will do first:
 
