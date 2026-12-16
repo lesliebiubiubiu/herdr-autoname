@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,42 @@ def patch_layout(layout: dict[str, Any], sidebar_width: int, layout_title: str |
     return out
 
 
+def build_launchd_path(bin_dir: Path) -> str:
+    entries: list[str] = []
+    candidates: list[Path] = [bin_dir, Path.home() / ".local" / "bin"]
+    for tool in ("hc", "herdr-app"):
+        found = shutil.which(tool)
+        if found:
+            candidates.append(Path(found).resolve().parent)
+            candidates.append(Path(found).parent)
+    candidates.extend(Path(p) for p in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"))
+    for p in candidates:
+        s = str(p)
+        if s and s not in entries:
+            entries.append(s)
+    return ":".join(entries)
+
+
+def bootout_service(service: str, timeout_s: float = 5.0) -> None:
+    subprocess.run(
+        ["launchctl", "bootout", service],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        chk = subprocess.run(
+            ["launchctl", "print", service],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if chk.returncode != 0:
+            return
+        time.sleep(0.1)
+
+
 def install_daemon(
     bin_dir: Path,
     state_dir: Path,
@@ -98,7 +135,7 @@ def install_daemon(
         tmpl.replace("__LABEL__", label)
         .replace("__BIN__", str(dst))
         .replace("__HOME__", str(home))
-        .replace("__PATH__", f"{bin_dir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        .replace("__PATH__", build_launchd_path(bin_dir))
         .replace("__LOG__", str(log_path))
     )
     if dry_run:
@@ -115,8 +152,8 @@ def install_daemon(
     if dry_run:
         print(f"[dry-run] reload launchd service {service}")
     else:
-        # Unload if previously loaded, then bootstrap + kickstart
-        subprocess.run(["launchctl", "bootout", service], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        # Unload and wait for async teardown before bootstrapping
+        bootout_service(service)
         rc = run_cmd(["launchctl", "bootstrap", domain, str(plist_path)], dry_run=False)
         if rc != 0:
             # Fallback to kickstart if already registered
@@ -136,7 +173,7 @@ def install_mod(herdr_home: Path, dry_run: bool) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists():
             shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("gpui-kit.d.ts", ".DS_Store"))
         print(f"Installed Herdr mod: {dst}")
 
     herdr_app = shutil.which("herdr-app")
@@ -188,7 +225,7 @@ def uninstall_all(bin_dir: Path, herdr_home: Path, label: str, layout_name: str,
         if dry_run:
             print(f"[dry-run] bootout {service} and remove {plist_path}")
         else:
-            subprocess.run(["launchctl", "bootout", service], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            bootout_service(service)
             if plist_path.exists():
                 plist_path.unlink()
                 print(f"Removed LaunchAgent: {plist_path}")

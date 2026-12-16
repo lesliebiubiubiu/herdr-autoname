@@ -95,6 +95,14 @@ class InstallerTests(unittest.TestCase):
             # Original main.json untouched
             self.assertEqual(json.loads(main_path.read_text(encoding="utf-8")), main_data)
 
+    def test_build_launchd_path_includes_custom_and_local_bin(self) -> None:
+        custom = Path("/tmp/custom-bin-dir")
+        parts = self.inst.build_launchd_path(custom).split(":")
+        self.assertEqual(parts[0], str(custom))
+        self.assertIn(str(Path.home() / ".local" / "bin"), parts)
+        self.assertIn("/usr/bin", parts)
+        self.assertEqual(len(parts), len(set(parts)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,7 +42,7 @@ When running multiple coding agents (Antigravity, Codex, Claude Code, Pi, etc.) 
 ## Prerequisites
 
 - **Herdr desktop app** (`herdr-app` and `hc` on `PATH`)
-- **Python 3.10+** (standard library only)
+- **Python 3.9+** (standard library only)
 - **macOS** for automatic `launchd` background service setup (on Linux, run `bin/herdr-autoname` directly or via systemd)
 
 ## Quick Start
